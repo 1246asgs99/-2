@@ -1,0 +1,999 @@
+name: Build APK
+
+# 폰 브라우저에서 이 파일 하나만 저장소에 올리면, 서버가 프로젝트를 만들어 APK로 빌드합니다.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: Generate project files
+        run: |
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'FISHEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.fishmacro"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.fishmacro"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          FISHEOF
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'FISHEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".MacroService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+
+                  <service
+                      android:name=".TapService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/tap_service_config" />
+                  </service>
+              </application>
+          </manifest>
+          FISHEOF
+          mkdir -p "$(dirname 'app/src/main/java/com/fishmacro/Analyzer.kt')"
+          cat > 'app/src/main/java/com/fishmacro/Analyzer.kt' <<'FISHEOF'
+          package com.fishmacro
+
+          import java.nio.ByteBuffer
+
+          /** 한 프레임을 분석한 결과 */
+          class Analysis(
+              val t: Long,
+              val mini: Boolean,      // 미니게임(빨간 정지 버튼 / 초록 바) 표시 중
+              val lime: Int,
+              val red: Int,
+              val gauge: Boolean,     // 충전 게이지(금색 구간) 표시 중
+              val gold: Int,
+              val goldTop: Float,     // 금색 구간 위쪽 y(px)
+              val goldBot: Float,     // 금색 구간 아래쪽 y(px)
+              val labelY: Float,      // 움직이는 초록 라벨 중심 y(px), 없으면 -1
+              val labelN: Int
+          )
+
+          /**
+           * 스크린샷 3장에서 실제로 측정한 색/위치 기준 (2560x1600 화면, 비율로 환산).
+           *  - 금색 구간: 대략 (163,126,74) ~ (217,173,68), y = 0.333 ~ 0.359
+           *  - 초록 라벨/미니게임 바: g>200, b<140
+           *  - 빨간 '정지' 버튼: r>190, g<100, b<100
+           */
+          object Analyzer {
+
+              private fun isGold(r: Int, g: Int, b: Int): Boolean =
+                  r > 140 && g > 100 && r > g + 15 && g > b + 25 && b < 130
+
+              private fun isLime(r: Int, g: Int, b: Int): Boolean =
+                  g > 200 && b < 140 && g > r + 20 && r < 215
+
+              private fun isRed(r: Int, g: Int, b: Int): Boolean =
+                  r > 190 && g < 100 && b < 100
+
+              fun analyze(buf: ByteBuffer, rowStride: Int, pixStride: Int, w: Int, h: Int, t: Long): Analysis {
+                  fun px(x: Int, y: Int): Int {
+                      val o = y * rowStride + x * pixStride
+                      return ((buf.get(o).toInt() and 255) shl 16) or
+                          ((buf.get(o + 1).toInt() and 255) shl 8) or
+                          (buf.get(o + 2).toInt() and 255)
+                  }
+
+                  var x: Int
+                  var y: Int
+                  var p: Int
+
+                  // 1) 미니게임: 하단 초록 바(핫바 위쪽 줄) + 빨간 정지 버튼
+                  var lime = 0
+                  y = (0.895 * h).toInt()
+                  val limeYEnd = (0.912 * h).toInt()
+                  val limeSy = maxOf(1, h / 400)
+                  val limeSx = maxOf(1, w / 256)
+                  while (y < limeYEnd) {
+                      x = (0.27 * w).toInt()
+                      val xe = (0.70 * w).toInt()
+                      while (x < xe) {
+                          p = px(x, y)
+                          if (isLime((p shr 16) and 255, (p shr 8) and 255, p and 255)) lime++
+                          x += limeSx
+                      }
+                      y += limeSy
+                  }
+
+                  var red = 0
+                  y = (0.895 * h).toInt()
+                  val redYEnd = (0.915 * h).toInt()
+                  val redSx = maxOf(1, w / 512)
+                  while (y < redYEnd) {
+                      x = (0.72 * w).toInt()
+                      val xe = (0.775 * w).toInt()
+                      while (x < xe) {
+                          p = px(x, y)
+                          if (isRed((p shr 16) and 255, (p shr 8) and 255, p and 255)) red++
+                          x += redSx
+                      }
+                      y += limeSy
+                  }
+                  val mini = lime >= 40 || red >= 12
+
+                  // 2) 충전 게이지의 금색 구간 (게이지 안쪽만 스캔)
+                  val gaugeXs = floatArrayOf(0.566f, 0.581f, 0.596f)
+                  val gSy = maxOf(1, h / 533)
+                  var gold = 0
+                  var gTop = Int.MAX_VALUE
+                  var gBot = -1
+                  for (gx in gaugeXs) {
+                      x = (gx * w).toInt()
+                      y = (0.31 * h).toInt()
+                      val ye = (0.545 * h).toInt()
+                      while (y < ye) {
+                          p = px(x, y)
+                          if (isGold((p shr 16) and 255, (p shr 8) and 255, p and 255)) {
+                              gold++
+                              if (y < gTop) gTop = y
+                              if (y > gBot) gBot = y
+                          }
+                          y += gSy
+                      }
+                  }
+                  val gauge = gold >= 20
+
+                  // 3) 움직이는 초록 라벨 (x1 행운 부스트)의 중심 높이
+                  var sum = 0L
+                  var n = 0
+                  val lSx = maxOf(1, w / 320)
+                  x = (0.63 * w).toInt()
+                  val lxe = (0.71 * w).toInt()
+                  while (x < lxe) {
+                      y = (0.22 * h).toInt()
+                      val ye = (0.66 * h).toInt()
+                      while (y < ye) {
+                          p = px(x, y)
+                          if (isLime((p shr 16) and 255, (p shr 8) and 255, p and 255)) {
+                              sum += y
+                              n++
+                          }
+                          y += gSy
+                      }
+                      x += lSx
+                  }
+                  val labelY = if (n >= 40) (sum.toFloat() / n) else -1f
+
+                  return Analysis(
+                      t, mini, lime, red, gauge, gold,
+                      if (gauge) gTop.toFloat() else -1f,
+                      if (gauge) gBot.toFloat() else -1f,
+                      labelY, n
+                  )
+              }
+          }
+          FISHEOF
+          mkdir -p "$(dirname 'app/src/main/java/com/fishmacro/MacroService.kt')"
+          cat > 'app/src/main/java/com/fishmacro/MacroService.kt' <<'FISHEOF'
+          package com.fishmacro
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.util.DisplayMetrics
+          import android.view.Display
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          /**
+           * 화면 캡처 + 플로팅 컨트롤 + 낚시 로직.
+           *  1) 아무것도 없으면 캐스트 위치를 꾹 누름
+           *  2) 충전 게이지의 금색 구간에 라벨이 들어오는 순간 손가락을 뗌
+           *  3) 미니게임이 뜨면 연타
+           */
+          class MacroService : Service() {
+
+              companion object {
+                  @Volatile
+                  var alive = false
+                  private const val CHANNEL = "fish_macro"
+                  private const val GRACE_MS = 1200L       // 미니게임 종료 후 대기
+                  private const val BITE_WAIT_MS = 25000L  // 캐스팅 후 입질 최대 대기
+              }
+
+              private val main = Handler(Looper.getMainLooper())
+              private var bgThread: HandlerThread? = null
+              private var bg: Handler? = null
+
+              private var projection: MediaProjection? = null
+              private var vd: VirtualDisplay? = null
+              private var reader: ImageReader? = null
+
+              @Volatile private var capW = 0
+              @Volatile private var capH = 0
+              @Volatile private var last: Analysis? = null
+              @Volatile private var enabled = false
+
+              private var logic: Thread? = null
+              private var wm: WindowManager? = null
+              private var panel: LinearLayout? = null
+              private var statusView: TextView? = null
+              private var lastStatus = ""
+              private var lastStatusAt = 0L
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              @Suppress("DEPRECATION")
+              private fun readData(intent: Intent?): Intent? {
+                  if (intent == null) return null
+                  return if (Build.VERSION.SDK_INT >= 33) {
+                      intent.getParcelableExtra("data", Intent::class.java)
+                  } else {
+                      intent.getParcelableExtra<Intent>("data")
+                  }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (alive) return START_NOT_STICKY
+                  val code = intent?.getIntExtra("code", 0) ?: 0
+                  val data = readData(intent)
+                  if (data == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "낚시 매크로", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val notif = Notification.Builder(this, CHANNEL)
+                      .setContentTitle("낚시 매크로 실행 중")
+                      .setContentText("화면 위 작은 창에서 시작/정지")
+                      .setSmallIcon(android.R.drawable.ic_menu_camera)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  } else {
+                      startForeground(1, notif)
+                  }
+
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  val proj = mpm.getMediaProjection(code, data)
+                  if (proj == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  proj.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() {
+                          main.post { stopSelf() }
+                      }
+                  }, main)
+                  projection = proj
+
+                  val t = HandlerThread("frames")
+                  t.start()
+                  bgThread = t
+                  bg = Handler(t.looper)
+
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  showOverlay()
+
+                  alive = true
+                  val th = Thread { runLoop() }
+                  th.isDaemon = true
+                  th.start()
+                  logic = th
+                  return START_NOT_STICKY
+              }
+
+              override fun onDestroy() {
+                  alive = false
+                  enabled = false
+                  logic?.interrupt()
+                  try {
+                      panel?.let { wm?.removeView(it) }
+                  } catch (e: Exception) {
+                  }
+                  try { vd?.release() } catch (e: Exception) {}
+                  try { reader?.close() } catch (e: Exception) {}
+                  try { projection?.stop() } catch (e: Exception) {}
+                  bgThread?.quitSafely()
+                  super.onDestroy()
+              }
+
+              // ------------------------------------------------------------------ 오버레이
+
+              private fun showOverlay() {
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  box.setBackgroundColor(0xCC000000.toInt())
+                  box.setPadding(12, 8, 12, 8)
+
+                  val st = TextView(this)
+                  st.text = "대기 중 (이 글자를 끌면 이동)"
+                  st.setTextColor(0xFFFFFFFF.toInt())
+                  st.textSize = 11f
+
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  val tg = Button(this)
+                  tg.text = "▶ 시작"
+                  tg.textSize = 12f
+                  val cl = Button(this)
+                  cl.text = "✕ 종료"
+                  cl.textSize = 12f
+                  row.addView(tg)
+                  row.addView(cl)
+                  box.addView(st)
+                  box.addView(row)
+
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.x = 350
+                  lp.y = 4
+
+                  var startX = 0
+                  var startY = 0
+                  var downX = 0f
+                  var downY = 0f
+                  st.setOnTouchListener { _, ev ->
+                      when (ev.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              startX = lp.x
+                              startY = lp.y
+                              downX = ev.rawX
+                              downY = ev.rawY
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              lp.x = startX + (ev.rawX - downX).toInt()
+                              lp.y = startY + (ev.rawY - downY).toInt()
+                              try { wm?.updateViewLayout(box, lp) } catch (e: Exception) {}
+                          }
+                      }
+                      true
+                  }
+
+                  tg.setOnClickListener {
+                      enabled = !enabled
+                      tg.text = if (enabled) "■ 정지" else "▶ 시작"
+                      status(if (enabled) "시작!" else "정지됨", true)
+                  }
+                  cl.setOnClickListener { stopSelf() }
+
+                  wm?.addView(box, lp)
+                  panel = box
+                  statusView = st
+              }
+
+              private fun status(s: String, force: Boolean = false) {
+                  val now = SystemClock.elapsedRealtime()
+                  if (!force && s == lastStatus && now - lastStatusAt < 500) return
+                  lastStatus = s
+                  lastStatusAt = now
+                  main.post { statusView?.text = s }
+              }
+
+              // ------------------------------------------------------------------ 화면 캡처
+
+              @Synchronized
+              @Suppress("DEPRECATION")
+              private fun ensureCapture(): Boolean {
+                  val proj = projection ?: return false
+                  val dm = DisplayMetrics()
+                  val disp = (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
+                      .getDisplay(Display.DEFAULT_DISPLAY)
+                  disp.getRealMetrics(dm)
+                  val w = dm.widthPixels
+                  val h = dm.heightPixels
+                  if (reader != null && w == capW && h == capH) return true
+                  return try {
+                      val nr = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+                      nr.setOnImageAvailableListener({ r -> onFrame(r) }, bg)
+                      val cur = vd
+                      if (cur == null) {
+                          vd = proj.createVirtualDisplay(
+                              "fishcap", w, h, dm.densityDpi,
+                              DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                              nr.surface, null, null
+                          )
+                      } else {
+                          cur.resize(w, h, dm.densityDpi)
+                          cur.surface = nr.surface
+                      }
+                      val old = reader
+                      reader = nr
+                      try { old?.close() } catch (e: Exception) {}
+                      capW = w
+                      capH = h
+                      last = null
+                      vd != null
+                  } catch (e: Exception) {
+                      status("캡처 오류: ${e.message}", true)
+                      false
+                  }
+              }
+
+              private fun onFrame(r: ImageReader) {
+                  val img = try { r.acquireLatestImage() } catch (e: Exception) { null } ?: return
+                  try {
+                      val p = img.planes[0]
+                      last = Analyzer.analyze(
+                          p.buffer, p.rowStride, p.pixelStride,
+                          img.width, img.height, SystemClock.elapsedRealtime()
+                      )
+                  } catch (e: Exception) {
+                  } finally {
+                      img.close()
+                  }
+              }
+
+              // ------------------------------------------------------------------ 낚시 로직
+
+              private fun pref(k: String, d: Float): Float =
+                  getSharedPreferences("cfg", Context.MODE_PRIVATE).getFloat(k, d)
+
+              private fun runLoop() {
+                  var lastMini = 0L
+                  var lastCast = 0L
+                  while (alive) {
+                      try {
+                          if (!enabled) {
+                              Thread.sleep(150)
+                              continue
+                          }
+                          val svc = TapService.instance
+                          if (svc == null) {
+                              status("접근성 서비스가 꺼져 있어요")
+                              Thread.sleep(500)
+                              continue
+                          }
+                          if (!ensureCapture()) {
+                              Thread.sleep(500)
+                              continue
+                          }
+                          val a = last
+                          if (a == null) {
+                              status("화면 대기 중…")
+                              Thread.sleep(100)
+                              continue
+                          }
+                          val now = SystemClock.elapsedRealtime()
+
+                          if (a.mini) {
+                              val tx = pref("tapX", 50f) / 100f * capW
+                              val ty = pref("tapY", 30f) / 100f * capH
+                              status("미니게임 연타 (lime=${a.lime} red=${a.red})")
+                              svc.tap(tx, ty, 20L)
+                              lastMini = now
+                              lastCast = 0L
+                              continue
+                          }
+                          if (now - lastMini < GRACE_MS) {
+                              Thread.sleep(50)
+                              continue
+                          }
+                          if (lastCast != 0L && now - lastCast < BITE_WAIT_MS) {
+                              status("입질 대기 중…")
+                              Thread.sleep(80)
+                              continue
+                          }
+                          val ok = castOnce(svc)
+                          if (ok) {
+                              lastCast = SystemClock.elapsedRealtime()
+                          } else {
+                              Thread.sleep(1500)
+                          }
+                      } catch (e: InterruptedException) {
+                          return
+                      } catch (e: Exception) {
+                          status("오류: ${e.message}", true)
+                          try { Thread.sleep(500) } catch (ie: InterruptedException) { return }
+                      }
+                  }
+              }
+
+              /** 꾹 눌러서 충전 -> 금색 구간에서 뗌. 캐스팅에 성공하면 true */
+              private fun castOnce(svc: TapService): Boolean {
+                  val cx = pref("castX", 60.1f) / 100f * capW
+                  val cy = pref("castY", 51.1f) / 100f * capH
+                  val lead = pref("lead", 100f)
+
+                  status("캐스팅: 누르는 중…", true)
+                  if (!svc.holdStart(cx, cy)) {
+                      status("터치 주입 실패 (접근성 확인)", true)
+                      return false
+                  }
+                  val t0 = SystemClock.elapsedRealtime()
+                  var zTop = -1f
+                  var zBot = -1f
+                  val hist = ArrayList<Pair<Long, Float>>()
+                  var lastT = 0L
+                  var released = false
+
+                  while (enabled && alive) {
+                      val now = SystemClock.elapsedRealtime()
+                      val a = last
+                      if (a != null) {
+                          if (a.gauge && zTop < 0f) {
+                              zTop = a.goldTop
+                              zBot = a.goldBot
+                          }
+                          if (a.labelY >= 0f && a.t != lastT) {
+                              lastT = a.t
+                              hist.add(Pair(a.t, a.labelY))
+                              while (hist.size > 2 && a.t - hist[0].first > 200L) hist.removeAt(0)
+                          }
+                          if (zTop >= 0f && a.labelY >= 0f) {
+                              var v = 0f
+                              if (hist.size >= 2) {
+                                  val f = hist.first()
+                                  val l = hist.last()
+                                  val dt = l.first - f.first
+                                  if (dt > 20L) v = (l.second - f.second) / dt.toFloat()
+                              }
+                              val pred = a.labelY + v * lead
+                              val margin = 0.004f * capH
+                              val inZone = pred >= zTop - margin && pred <= zBot + margin
+                              val passed = a.labelY < zTop - 0.02f * capH
+                              status("충전 중 label=${a.labelY.toInt()} zone=${zTop.toInt()}~${zBot.toInt()}")
+                              if (inZone || passed) {
+                                  svc.holdEnd(cx, cy)
+                                  released = true
+                                  status("캐스팅! label=${a.labelY.toInt()}", true)
+                                  break
+                              }
+                          }
+                      }
+                      if (now - t0 > 3500L && zTop < 0f) {
+                          status("게이지를 못 찾음 → 취소", true)
+                          break
+                      }
+                      if (now - t0 > 9000L) break
+                      if (!svc.holdContinue(cx, cy)) break
+                  }
+                  if (!released) svc.holdEnd(cx, cy)
+                  return released
+              }
+          }
+          FISHEOF
+          mkdir -p "$(dirname 'app/src/main/java/com/fishmacro/MainActivity.kt')"
+          cat > 'app/src/main/java/com/fishmacro/MainActivity.kt' <<'FISHEOF'
+          package com.fishmacro
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.View
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var info: TextView
+              private val fields = LinkedHashMap<String, EditText>()
+
+              private fun addField(root: LinearLayout, label: String, key: String, def: Float) {
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  val tv = TextView(this)
+                  tv.text = label
+                  tv.textSize = 14f
+                  tv.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                  val et = EditText(this)
+                  et.setText(getSharedPreferences("cfg", Context.MODE_PRIVATE).getFloat(key, def).toString())
+                  et.inputType = android.text.InputType.TYPE_CLASS_NUMBER or
+                      android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+                  et.layoutParams = LinearLayout.LayoutParams(220, LinearLayout.LayoutParams.WRAP_CONTENT)
+                  row.addView(tv)
+                  row.addView(et)
+                  root.addView(row)
+                  fields[key] = et
+              }
+
+              private fun addButton(root: LinearLayout, text: String, onClick: () -> Unit) {
+                  val b = Button(this)
+                  b.text = text
+                  b.setOnClickListener { onClick() }
+                  root.addView(b)
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val sv = ScrollView(this)
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(36, 48, 36, 48)
+                  sv.addView(root)
+                  setContentView(sv)
+
+                  val title = TextView(this)
+                  title.text = "로블록스 낚시 매크로"
+                  title.textSize = 22f
+                  root.addView(title)
+
+                  info = TextView(this)
+                  info.textSize = 14f
+                  info.setPadding(0, 16, 0, 16)
+                  root.addView(info)
+
+                  addButton(root, "1. 다른 앱 위에 표시 권한") {
+                      startActivity(
+                          Intent(
+                              Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:$packageName")
+                          )
+                      )
+                  }
+                  addButton(root, "2. 접근성 서비스 켜기 (로블 낚시 매크로)") {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  }
+                  addButton(root, "3. 시작 (화면 캡처 허용 → 전체 화면 선택)") { startCapture() }
+                  addButton(root, "중지 / 종료") {
+                      stopService(Intent(this, MacroService::class.java))
+                      refresh()
+                  }
+
+                  val sp = TextView(this)
+                  sp.text = "\n[위치/설정]  (화면 대비 %, 필요할 때만 수정)"
+                  sp.textSize = 14f
+                  root.addView(sp)
+                  addField(root, "캐스트 누를 위치 X%", "castX", 60.1f)
+                  addField(root, "캐스트 누를 위치 Y%", "castY", 51.1f)
+                  addField(root, "미니게임 탭 위치 X%", "tapX", 50f)
+                  addField(root, "미니게임 탭 위치 Y%", "tapY", 30f)
+                  addField(root, "뗄 때 보정(ms, 크면 일찍 뗌)", "lead", 100f)
+
+                  val help = TextView(this)
+                  help.textSize = 13f
+                  help.setPadding(0, 24, 0, 0)
+                  help.text = "사용법\n" +
+                      "• 1,2번 허용 후 3번을 누르고 화면 공유는 '전체 화면'으로 선택하세요.\n" +
+                      "• 로블록스(가로 화면)로 이동하면 화면 위에 작은 창이 떠 있어요. ▶ 시작을 누르면 동작합니다.\n" +
+                      "• 캐스트 위치는 '길게 눌러 캐스트하기' 버튼 위치(기본 60%,51%)입니다. 안 맞으면 수정하세요.\n" +
+                      "• 미니게임 탭이 안 먹으면 탭 위치를 바(50%, 91%)로 바꿔 보세요.\n" +
+                      "• 뗄 때 타이밍이 늦으면 보정값을 올리고, 일찍 떼면 내리세요."
+                  root.addView(help)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              override fun onPause() {
+                  saveCfg()
+                  super.onPause()
+              }
+
+              private fun saveCfg() {
+                  val ed = getSharedPreferences("cfg", Context.MODE_PRIVATE).edit()
+                  for ((k, v) in fields) {
+                      val f = v.text.toString().toFloatOrNull()
+                      if (f != null) ed.putFloat(k, f)
+                  }
+                  ed.apply()
+              }
+
+              private fun refresh() {
+                  val ov = Settings.canDrawOverlays(this)
+                  val ac = TapService.instance != null
+                  val run = MacroService.alive
+                  info.text = "다른 앱 위에 표시: " + (if (ov) "OK" else "필요") + "\n" +
+                      "접근성 서비스: " + (if (ac) "OK" else "필요") + "\n" +
+                      "매크로 서비스: " + (if (run) "실행 중" else "꺼짐")
+              }
+
+              private fun startCapture() {
+                  saveCfg()
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "먼저 1번 권한을 허용하세요", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  if (TapService.instance == null) {
+                      Toast.makeText(this, "먼저 2번 접근성 서비스를 켜세요", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  if (MacroService.alive) {
+                      Toast.makeText(this, "이미 실행 중이에요. 먼저 중지하세요", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  startActivityForResult(mpm.createScreenCaptureIntent(), 100)
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 100 && resultCode == RESULT_OK && data != null) {
+                      val i = Intent(this, MacroService::class.java)
+                      i.putExtra("code", resultCode)
+                      i.putExtra("data", data)
+                      startForegroundService(i)
+                      Toast.makeText(this, "시작됨! 로블록스로 이동하세요", Toast.LENGTH_LONG).show()
+                      moveTaskToBack(true)
+                  }
+              }
+          }
+          FISHEOF
+          mkdir -p "$(dirname 'app/src/main/java/com/fishmacro/TapService.kt')"
+          cat > 'app/src/main/java/com/fishmacro/TapService.kt' <<'FISHEOF'
+          package com.fishmacro
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Path
+          import android.view.accessibility.AccessibilityEvent
+          import java.util.concurrent.CountDownLatch
+          import java.util.concurrent.TimeUnit
+          import java.util.concurrent.atomic.AtomicBoolean
+
+          /**
+           * 접근성 서비스: 터치 주입 전용 (화면 내용은 읽지 않음).
+           * 꾹 누르기는 'willContinue' 스트로크를 이어 붙여서 원하는 순간에 뗄 수 있게 한다.
+           */
+          class TapService : AccessibilityService() {
+
+              companion object {
+                  @Volatile
+                  var instance: TapService? = null
+                  private const val SEG_MS = 60L
+              }
+
+              private var stroke: GestureDescription.StrokeDescription? = null
+
+              override fun onServiceConnected() {
+                  instance = this
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {}
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  instance = null
+                  return super.onUnbind(intent)
+              }
+
+              override fun onDestroy() {
+                  instance = null
+                  super.onDestroy()
+              }
+
+              private fun dispatchBlocking(g: GestureDescription, timeoutMs: Long): Boolean {
+                  val latch = CountDownLatch(1)
+                  val ok = AtomicBoolean(false)
+                  val cb = object : AccessibilityService.GestureResultCallback() {
+                      override fun onCompleted(gestureDescription: GestureDescription?) {
+                          ok.set(true)
+                          latch.countDown()
+                      }
+
+                      override fun onCancelled(gestureDescription: GestureDescription?) {
+                          latch.countDown()
+                      }
+                  }
+                  if (!dispatchGesture(g, cb, null)) return false
+                  latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+                  return ok.get()
+              }
+
+              private fun pointPath(x: Float, y: Float): Path {
+                  val p = Path()
+                  p.moveTo(x, y)
+                  return p
+              }
+
+              /** 짧게 한 번 탭 (끝날 때까지 대기) */
+              fun tap(x: Float, y: Float, durMs: Long): Boolean {
+                  val s = GestureDescription.StrokeDescription(pointPath(x, y), 0L, durMs)
+                  val g = GestureDescription.Builder().addStroke(s).build()
+                  return dispatchBlocking(g, 500L)
+              }
+
+              /** 꾹 누르기 시작 (손가락은 계속 눌린 상태로 유지) */
+              fun holdStart(x: Float, y: Float): Boolean {
+                  val s = GestureDescription.StrokeDescription(pointPath(x, y), 0L, SEG_MS, true)
+                  stroke = s
+                  val ok = dispatchBlocking(GestureDescription.Builder().addStroke(s).build(), 600L)
+                  if (!ok) stroke = null
+                  return ok
+              }
+
+              /** 누른 상태를 SEG_MS 만큼 더 이어감 */
+              fun holdContinue(x: Float, y: Float): Boolean {
+                  val prev = stroke ?: return false
+                  return try {
+                      val s = prev.continueStroke(pointPath(x, y), 0L, SEG_MS, true)
+                      stroke = s
+                      val ok = dispatchBlocking(GestureDescription.Builder().addStroke(s).build(), 600L)
+                      if (!ok) stroke = null
+                      ok
+                  } catch (e: Exception) {
+                      stroke = null
+                      false
+                  }
+              }
+
+              /** 손가락 떼기 */
+              fun holdEnd(x: Float, y: Float) {
+                  val prev = stroke ?: return
+                  stroke = null
+                  try {
+                      val s = prev.continueStroke(pointPath(x, y), 0L, 1L, false)
+                      dispatchBlocking(GestureDescription.Builder().addStroke(s).build(), 500L)
+                  } catch (e: Exception) {
+                  }
+              }
+          }
+          FISHEOF
+          mkdir -p "$(dirname 'app/src/main/res/values/strings.xml')"
+          cat > 'app/src/main/res/values/strings.xml' <<'FISHEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">로블 낚시 매크로</string>
+              <string name="a11y_desc">화면을 대신 터치(꾹 누르기/연타)하기 위해 필요합니다. 화면 내용은 읽지 않습니다.</string>
+          </resources>
+          FISHEOF
+          mkdir -p "$(dirname 'app/src/main/res/xml/tap_service_config.xml')"
+          cat > 'app/src/main/res/xml/tap_service_config.xml' <<'FISHEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/a11y_desc"
+              android:notificationTimeout="100" />
+          FISHEOF
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'FISHEOF'
+          plugins {
+              id("com.android.application") version "8.2.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.22" apply false
+          }
+          FISHEOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'FISHEOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          FISHEOF
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'FISHEOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FishMacro"
+          include(":app")
+          FISHEOF
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk fishmacro.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fishmacro-apk
+          path: fishmacro.apk
+
+      - name: Publish release (APK 직접 다운로드용)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: 낚시 매크로 빌드 ${{ github.run_number }}
+          files: fishmacro.apk
